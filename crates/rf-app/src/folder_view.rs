@@ -2144,6 +2144,7 @@ impl FolderView {
             if std::mem::replace(&mut folder_order, order) != order {
                 this.folder_order_changed(order, cx);
             }
+            this.follow_settings_columns(cx);
             let s = cx.global::<crate::settings::Settings>();
             let (hidden, system, dot) = (s.show_hidden, s.show_system_files, !s.show_dot_files);
             if (this.filter.show_hidden, this.filter.show_system, this.filter.dot_hidden) != (hidden, system, dot) {
@@ -5085,7 +5086,11 @@ impl FolderView {
         self.own_cols = (!cx.global::<crate::settings::Settings>().sync_layout)
             .then(|| own_layout_key(self.location()))
             .flatten()
-            .and_then(|p| crate::layouts::columns(&p, cx));
+            .and_then(|p| crate::layouts::columns(&p, cx))
+            .map(|mut c| {
+                c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
+                c
+            });
         let s = cx.global::<crate::settings::Settings>().clone();
         let first = !std::mem::replace(&mut self.layout_seeded, true);
         if s.sync_layout {
@@ -5702,7 +5707,7 @@ impl FolderView {
     /// Items a command acts on: the marked ones, else (Total Commander's keys) the one under the cursor. Entry numbers, in order.
     fn acted_on(&self) -> Vec<u32> {
         let under_cursor = self.cursor.and_then(|c| self.visible.get(c)).copied();
-        acted_on_of(&self.selected, self.tc_on, under_cursor)
+        acted_on_of(&self.selected, self.tc_on, under_cursor, &self.visible)
     }
 
     /// Moves the keyboard focus (the outline) without touching the selection: the Explorer walk with Ctrl+arrows, whose
@@ -9508,14 +9513,24 @@ impl FolderView {
         self.own_cols.as_ref().unwrap_or(&cx.global::<crate::settings::Settings>().columns)
     }
 
+    /// Settings changed which columns are on. A folder that only resized its columns follows it at once (issue 4053).
+    fn follow_settings_columns(&mut self, cx: &mut Context<Self>) {
+        if let Some(c) = &mut self.own_cols {
+            c.follow_settings(&cx.global::<crate::settings::Settings>().columns);
+        }
+    }
+
     /// Changes the Details columns: with each folder keeping its own layout, those of this folder (from Settings' the first time);
-    /// with one layout everywhere, or where the place is not a folder (a search, a tag), those of Settings.
+    /// with one layout everywhere, or where the place is not a folder (a search, a tag), those of Settings. A resize keeps
+    /// only the widths for the folder. Which columns are on follows Settings until the folder chooses them itself.
     pub(crate) fn update_cols(&mut self, cx: &mut Context<Self>, f: impl FnOnce(&mut crate::settings::ColumnPrefs)) {
         let own = (!cx.global::<crate::settings::Settings>().sync_layout).then(|| own_layout_key(self.location())).flatten();
         match own {
             Some(dir) => {
-                let mut c = self.col_prefs(cx).clone();
+                let before = self.col_prefs(cx).clone();
+                let mut c = before.clone();
                 f(&mut c);
+                c.note_folder_choice(&before);
                 crate::layouts::set_columns(&dir, c.clone(), cx);
                 self.own_cols = Some(c);
             }
@@ -12383,11 +12398,18 @@ mod tile_tests {
         use std::collections::HashSet;
         let none: HashSet<u32> = HashSet::new();
         let marked: HashSet<u32> = [5, 2].into_iter().collect();
-        assert_eq!(super::acted_on_of(&none, true, Some(3)), vec![3]);
-        assert_eq!(super::acted_on_of(&none, false, Some(3)), Vec::<u32>::new());
-        assert_eq!(super::acted_on_of(&none, true, None), Vec::<u32>::new());
-        assert_eq!(super::acted_on_of(&marked, true, Some(3)), vec![2, 5]);
-        assert_eq!(super::acted_on_of(&marked, false, Some(3)), vec![2, 5]);
+        let shown = [5, 3, 2];
+        assert_eq!(super::acted_on_of(&none, true, Some(3), &shown), vec![3]);
+        assert_eq!(super::acted_on_of(&none, false, Some(3), &shown), Vec::<u32>::new());
+        assert_eq!(super::acted_on_of(&none, true, None, &shown), Vec::<u32>::new());
+        assert_eq!(super::acted_on_of(&marked, true, Some(3), &shown), vec![5, 2], "in the list's order");
+        assert_eq!(super::acted_on_of(&marked, false, Some(3), &shown), vec![5, 2]);
+        // (issue 4444) numbered files read as 1, 10, 100, 11, 2 and shown as 1, 2, 10, 11, 100: a rename takes the shown order
+        let read_order: HashSet<u32> = [0, 1, 2, 3, 4].into_iter().collect();
+        assert_eq!(super::acted_on_of(&read_order, false, None, &[0, 4, 1, 3, 2]), vec![0, 4, 1, 3, 2]);
+        // a marked entry the filter hides comes after the shown ones
+        let with_hidden: HashSet<u32> = [7, 2, 9].into_iter().collect();
+        assert_eq!(super::acted_on_of(&with_hidden, false, None, &[9, 1, 2]), vec![9, 2, 7]);
     }
 
     #[test]
@@ -12486,14 +12508,24 @@ fn typing_starts_search(to_search: bool, to_filter: bool, has_path: bool, in_she
     Some(to_search && !in_shell)
 }
 
-/// The entry numbers a command acts on, in order: the marked ones, else (`cursor_acts`: Total Commander's keys, the list has the
-/// keyboard) the one under the cursor. Pure.
-fn acted_on_of(selected: &HashSet<u32>, cursor_acts: bool, under_cursor: Option<u32>) -> Vec<u32> {
-    let mut v: Vec<u32> = selected.iter().copied().collect();
-    if v.is_empty() && cursor_acts {
-        v.extend(under_cursor);
+/// The entry numbers a command acts on, in the order the list shows them (`visible`): the marked ones, else (`cursor_acts`: Total
+/// Commander's keys, the list has the keyboard) the one under the cursor. Marked entries the list does not show (filtered out) come
+/// after, in the order they were read. Pure.
+///
+/// WHY the shown order (issue 4444): the entries were in the order the folder was read, which NTFS gives letter by letter
+/// ("1, 10, 100, 101, 11"), so a batch rename of numbered files numbered them in that order instead of the list's 1, 2, 3, as
+/// Explorer does.
+fn acted_on_of(selected: &HashSet<u32>, cursor_acts: bool, under_cursor: Option<u32>, visible: &[u32]) -> Vec<u32> {
+    if selected.is_empty() {
+        return if cursor_acts { under_cursor.into_iter().collect() } else { Vec::new() };
     }
-    v.sort_unstable();
+    let mut v: Vec<u32> = visible.iter().copied().filter(|i| selected.contains(i)).collect();
+    if v.len() < selected.len() {
+        let shown: HashSet<u32> = v.iter().copied().collect();
+        let mut rest: Vec<u32> = selected.iter().copied().filter(|i| !shown.contains(i)).collect();
+        rest.sort_unstable();
+        v.extend(rest);
+    }
     v
 }
 
@@ -13057,6 +13089,16 @@ pub(crate) fn open_file_or_link(path: PathBuf, cx: &mut App, folder: impl FnOnce
     .detach();
 }
 
+/// Where a file of a server (FTP, SFTP) is downloaded to be opened: a folder of its own for each folder of each server, so two files of
+/// one name from two folders are two copies (#1716: both went to one folder by name, and the second, downloaded over the first, could
+/// land in a program that still had the first open).
+fn remote_open_dir(url: &std::path::Path) -> PathBuf {
+    let folder = url.parent().map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
+    // FNV-1a: the same folder gets the same name in every run, and the address (which can hold an FTP password) is not written out
+    let hash = folder.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    std::env::temp_dir().join("rustyfiles-ftp").join(format!("{hash:016x}"))
+}
+
 pub(crate) fn open_in_background(path: PathBuf, cx: &mut App) {
     open_in_background_sorted(path, SortKey::Name, true, cx)
 }
@@ -13079,7 +13121,7 @@ pub(crate) fn open_in_background_sorted(path: PathBuf, key: SortKey, ascending: 
                 log::warn!("sftp open {path:?}: the name cannot be a file's name on Windows");
                 return;
             }
-            let dir = std::env::temp_dir().join("rustyfiles-ftp");
+            let dir = remote_open_dir(&path);
             let _ = std::fs::create_dir_all(&dir);
             let local = dir.join(name);
             if let Err(e) = rf_win::remote::download(&path.to_string_lossy(), &local) {
@@ -15173,6 +15215,23 @@ mod recent_sort_tests {
         let mut v = vec![r("b", Some(5)), r("a", Some(1))];
         sort_recent(&mut v, RecentSort::Opened);
         assert_eq!(v.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+    }
+}
+#[cfg(test)]
+mod remote_open_dir_tests {
+    use super::remote_open_dir;
+    use std::path::Path;
+
+    #[test]
+    fn two_folders_of_a_server_keep_their_opened_files_apart() {
+        let a = remote_open_dir(Path::new("sftp://me@h/srv/a/notes.txt"));
+        assert_eq!(a, remote_open_dir(Path::new("sftp://me@h/srv/a/other.txt")), "one folder, one place");
+        assert_ne!(a, remote_open_dir(Path::new("sftp://me@h/srv/b/notes.txt")), "another folder");
+        assert_ne!(a, remote_open_dir(Path::new("sftp://me@other/srv/a/notes.txt")), "another server");
+        assert_ne!(remote_open_dir(Path::new("sftp://me@h/x.txt")), remote_open_dir(Path::new("sftp://me@g/x.txt")), "two servers' roots");
+        assert!(a.starts_with(std::env::temp_dir().join("rustyfiles-ftp")));
+        let ftp = remote_open_dir(Path::new("ftp://user:secret@h/a/notes.txt"));
+        assert!(!ftp.to_string_lossy().contains("secret"), "a password in the address is not written out");
     }
 }
 #[cfg(test)]

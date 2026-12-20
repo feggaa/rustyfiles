@@ -74,6 +74,9 @@ struct State {
     /// Add-ons whose "Check for updates" is reading the list now, and those it found up to date.
     checking: std::collections::HashSet<String>,
     up_to_date: std::collections::HashSet<String>,
+    /// hypersnip's drawing tools after a region (its own settings file, read off the interface thread when its card first shows them).
+    hypersnip_tools: Option<bool>,
+    hypersnip_tools_reading: bool,
     /// Each add-on's stars and downloads, by id: the numbers kept on disk at once, GitHub's when they have come.
     stats: HashMap<String, addons::Stats>,
     /// The numbers were asked for (once for a list; the page's Refresh asks again), and whether the next asking is the Refresh's.
@@ -424,7 +427,7 @@ fn shot(url: &str, cx: &mut App) -> Option<(Arc<RenderImage>, f32)> {
     if let Some(got) = st.shots.get(url) {
         return got.clone();
     }
-    if !url.starts_with("https://") || !st.shot_loading.insert(url.to_string()) {
+    if !(url.starts_with("https://") || url.starts_with("thumbnail:")) || !st.shot_loading.insert(url.to_string()) {
         return None;
     }
     let url = url.to_string();
@@ -470,6 +473,13 @@ const LOGO_KEEP: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3
 /// A screenshot: the copy kept on disk when there is one (its file is named after its address, so a new picture has a new
 /// address and an old copy is never stale), else from the web, and kept. Runs off the interface thread.
 fn read_shot(url: &str) -> Option<(Arc<RenderImage>, f32)> {
+    if let Some(hex) = url.strip_prefix("thumbnail:") {
+        if hex.len() > 128 * 1024 || !hex.is_ascii() || hex.len() % 2 != 0 {
+            return None;
+        }
+        let bytes = (0..hex.len()).step_by(2).map(|i| u8::from_str_radix(&hex[i..i+2], 16)).collect::<Result<Vec<_>, _>>().ok()?;
+        return decode_shot(&bytes);
+    }
     let path = shot_path(url);
     if let Some(kept) = path.as_ref().and_then(|p| std::fs::read(p).ok()).and_then(|b| decode_shot(&b)) {
         return Some(kept);
@@ -530,6 +540,16 @@ pub(crate) fn install_blocking(info: &AddonInfo, progress: &dyn Fn(u64, u64), ca
     // (after a failed update too: the old version is still the installed one)
     if was_running {
         let _ = crate::hyperdownload::connect();
+    }
+    // hypersnip: an older one that keeps running (resident for its hotkey, or left by its settings window) kept answering every snip
+    // after an update (2026-12-20). The new one is started as at sign-in: from 0.1.7 it ends an older one from a sibling version
+    // folder and takes its place, and it ends by itself when it has no hotkey to hold.
+    if r.is_ok()
+        && info.id == "hypersnip"
+        && let Some(exe) = addons::program(&info.id)
+        && let Err(e) = std::process::Command::new(&exe).arg("--resident").spawn()
+    {
+        log::warn!("add-on: the updated hypersnip did not start: {e}");
     }
     r
 }
@@ -740,6 +760,25 @@ fn remove(id: String, cx: &mut App) {
     .detach();
 }
 
+/// Starts an add-on's program with rustyfiles' theme and language (it takes them for its first frame: HyperTask's README) and
+/// `extra`, off the interface thread.
+fn start_program(exe: std::path::PathBuf, extra: Option<&'static str>, cx: &mut App) {
+    let s = cx.global::<crate::settings::Settings>();
+    let theme = match s.theme {
+        crate::settings::ThemePref::System => "system",
+        crate::settings::ThemePref::Light => "light",
+        crate::settings::ThemePref::Dark => "dark",
+        crate::settings::ThemePref::Black => "black",
+    };
+    let mut args = vec!["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
+    args.extend(extra.map(str::to_string));
+    std::thread::spawn(move || {
+        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
+            log::warn!("add-on: could not start {}: {e}", exe.display());
+        }
+    });
+}
+
 fn open_url(url: String) {
     std::thread::spawn(move || {
         let _ = rf_win::shell::open(std::path::Path::new(&url));
@@ -939,7 +978,50 @@ fn decode_logo(bytes: &[u8], url: &str) -> Option<Arc<RenderImage>> {
 
 /// Whether an add-on has settings of its own in rustyfiles (its card gets a "Settings" button).
 fn has_settings(id: &str) -> bool {
-    id == crate::hyperdownload::ID || id == "hypertask" || id == crate::ctx_menu::INALTERM
+    id == crate::hyperdownload::ID || id == "hypertask" || id == crate::ctx_menu::INALTERM || id == "hypersnip"
+}
+
+/// hypersnip's drawing tools as its card shows them: read from its file the first time (true, its default, until then).
+fn hypersnip_tools(cx: &mut App) -> bool {
+    let st = state(cx);
+    if st.hypersnip_tools.is_none() && !st.hypersnip_tools_reading {
+        st.hypersnip_tools_reading = true;
+        cx.spawn(async move |cx| {
+            let on = cx.background_spawn(async { addons::hypersnip_tools() }).await;
+            cx.update(|cx| {
+                let st = state(cx);
+                st.hypersnip_tools = Some(on);
+                st.hypersnip_tools_reading = false;
+                cx.refresh_windows();
+            });
+        })
+        .detach();
+    }
+    state(cx).hypersnip_tools.unwrap_or(true)
+}
+
+/// The card's switch: shown at once, written to hypersnip's file on a worker thread (a failure is said under the card).
+fn set_hypersnip_tools(on: bool, cx: &mut App) {
+    state(cx).hypersnip_tools = Some(on);
+    cx.refresh_windows();
+    cx.spawn(async move |cx| {
+        let r = cx.background_spawn(async move { addons::set_hypersnip_tools(on) }).await;
+        cx.update(|cx| {
+            let st = state(cx);
+            match r {
+                Ok(()) => {
+                    st.errors.remove("hypersnip");
+                }
+                Err(e) => {
+                    log::warn!("add-on: hypersnip's setting was not written: {e}");
+                    st.errors.insert("hypersnip".into(), e);
+                    st.hypersnip_tools = None;
+                }
+            }
+            cx.refresh_windows();
+        });
+    })
+    .detach();
 }
 
 /// The terminal rustyfiles should use once the add-on `id` is installed, when that changes it: inalterm becomes the terminal
@@ -1015,6 +1097,26 @@ fn addon_settings(id: &str, info: Option<&AddonInfo>, p: &Palette, cx: &mut App)
                 }),
             ));
         }
+        "hypersnip" => {
+            out.push(heading(p, t!("hypersnip ayarları"), None));
+            let snip = cx.global::<crate::settings::Settings>().hypersnip_snip;
+            out.push(card(
+                p,
+                L::Scissors,
+                t!("Ekran alıntısını hypersnip alsın"),
+                Some(t!("Win+Shift+S, kontrol merkezindeki Ekran alıntısı düğmesi ve rustyfiles --snip, rustyfiles'ın kendi alıntısı yerine hypersnip'i açar. hypersnip açılamazsa rustyfiles'ın kendi alıntısı çalışır.")),
+                crate::settings_view::switch("addon-hypersnip-snip", p, snip, move |_, cx| crate::settings::update(cx, |s| s.hypersnip_snip = !snip)),
+            ));
+            // (the same switch as the pen button on hypersnip's toolbar: its setting "Copy as soon as a region is drawn", turned around)
+            let on = hypersnip_tools(cx);
+            out.push(card(
+                p,
+                L::PenTool,
+                t!("Bölge seçilince çizim araçları açılsın"),
+                Some(t!("Seçilen bölgenin yanında oklar, şekiller, yazı, bulanıklaştırma gibi araçlar çıkar; Enter ya da Ctrl+C ile kopyalanır. Kapalıyken bölge çizilir çizilmez panoya kopyalanır. Aynı düğme hypersnip'in araç çubuğunda da var.")),
+                crate::settings_view::switch("addon-hypersnip-tools", p, on, move |_, cx| set_hypersnip_tools(!on, cx)),
+            ));
+        }
         "hypertask" => {
             out.push(heading(p, t!("HyperTask ayarları"), None));
             let on = cx.global::<crate::settings::Settings>().dock_hypertask;
@@ -1045,6 +1147,7 @@ fn symbol(id: &str) -> L {
         "hyperdownload" => L::CloudDownload,
         "hypertask" => L::Activity,
         "inalterm" => L::SquareTerminal,
+        "hypersnip" => L::Scissors,
         _ => L::Package,
     }
 }
@@ -1205,6 +1308,10 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
     if info.experimental {
         badges = badges.child(crate::settings_view::experimental_pill(p));
     }
+    // the systems it has a build for (the user, 2026-12-20: which add-on runs where, at a glance)
+    for sys in info.systems() {
+        badges = badges.child(pill(p, Some(L::Monitor), sys.name(), false));
+    }
     // the add-on's own logo when it has come (the web, or the copy kept for no connection), else our symbol for it
     let mark: AnyElement = match logo(info, cx) {
         Some(l) => img(l).flex_shrink_0().size(px(36.)).rounded(crate::theme::RADIUS_SM).into_any_element(),
@@ -1357,23 +1464,19 @@ fn addon_row(info: &AddonInfo, p: &Palette, cx: &mut App) -> AnyElement {
             let program = (id != crate::hyperdownload::ID).then(|| addons::program(&id)).flatten();
             let can_open = program.is_some();
             if let Some(exe) = program {
-                row = row.child(action(SharedString::from(format!("addon-open-{id}")), p, t!("Aç"), !update, move |_, cx| {
-                    // (the add-on takes rustyfiles' theme and language for its first frame: HyperTask's README)
-                    let s = cx.global::<crate::settings::Settings>();
-                    let theme = match s.theme {
-                        crate::settings::ThemePref::System => "system",
-                        crate::settings::ThemePref::Light => "light",
-                        crate::settings::ThemePref::Dark => "dark",
-                        crate::settings::ThemePref::Black => "black",
-                    };
-                    let args = ["--theme".to_string(), theme.to_string(), "--lang".to_string(), s.language.code().to_string()];
-                    let exe = exe.clone();
-                    std::thread::spawn(move || {
-                        if let Err(e) = std::process::Command::new(&exe).args(&args).spawn() {
-                            log::warn!("add-on: could not start {}: {e}", exe.display());
-                        }
-                    });
+                // hypersnip's own start is its settings window, so its card says so with a Settings button, and Open takes a snip
+                // (asked for on 2026-12-20: "the settings button did not come here")
+                let snip = id == "hypersnip";
+                let (label, extra) = if snip { (t!("Ekran alıntısı al"), Some("--snip")) } else { (t!("Aç"), None) };
+                let open_exe = exe.clone();
+                row = row.child(action(SharedString::from(format!("addon-open-{id}")), p, label, !update, move |_, cx| {
+                    start_program(open_exe.clone(), extra, cx)
                 }));
+                if snip {
+                    row = row.child(action(SharedString::from(format!("addon-settings-{id}")), p, t!("Ayarlar"), false, move |_, cx| {
+                        start_program(exe.clone(), Some("--settings"), cx)
+                    }));
+                }
             }
             if update {
                 let i = info.clone();
@@ -1500,6 +1603,10 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
             if n == 0 { div().h_full().flex_shrink_0().w(relative(0.5)).bg(c) } else { div().h_full().flex_1().bg(c) }
         }));
 
+    let strip = match info.preview.as_deref().filter(|s| s.starts_with("thumbnail:")).and_then(|s| shot(s, cx)) {
+        Some((picture, _)) => img(picture).w_full().h(px(106.)).object_fit(ObjectFit::Cover).rounded(crate::theme::RADIUS_SM).into_any_element(),
+        None => strip.into_any_element(),
+    };
     let mut pills = h_flex().gap_1p5().flex_wrap().items_center().child(maker_badge(p, info.maker(), short_author(info.author.as_deref()).as_deref()));
     if applied {
         pills = pills.child(pill(p, Some(L::Check), t!("Uygulanıyor"), true));
@@ -1516,7 +1623,7 @@ fn theme_card(info: &ThemeInfo, p: &Palette, cx: &mut App) -> AnyElement {
         if !applied {
             row = row.child(action(SharedString::from(format!("theme-apply-{id}")), p, t!("Uygula"), true, move |_, cx| {
                 let n = apply_id.clone();
-                crate::settings::update(cx, |s| s.theme_folder = n)
+                crate::theme_bundle::select(n, cx)
             }));
         }
         row.child(action(SharedString::from(format!("theme-remove-{id}")), p, t!("Kaldır"), false, move |_, cx| remove_theme(remove_id.clone(), cx))).into_any_element()
@@ -1605,10 +1712,12 @@ fn install_theme(info: ThemeInfo, cx: &mut App) {
             })
             .await;
         cx.update(|cx| {
-            // (a theme that is the one in use is read again: its colours may have changed)
+            // (a theme that is the one in use is read again: its colours or type may have changed)
             if got.is_ok() && cx.global::<crate::settings::Settings>().theme_folder == id {
                 crate::themes::set("");
                 crate::themes::set(&id);
+                cx.global::<crate::settings::Settings>().apply_text_size();
+                crate::settings::apply_component_theme(cx);
             }
             let st = cx.global_mut::<State>();
             st.busy.remove(&key);
@@ -1629,7 +1738,7 @@ fn install_theme(info: ThemeInfo, cx: &mut App) {
 /// Removes a theme's folder; when it is the theme in use, the built-in look comes back first.
 fn remove_theme(id: String, cx: &mut App) {
     if cx.global::<crate::settings::Settings>().theme_folder == id {
-        crate::settings::update(cx, |s| s.theme_folder.clear());
+        crate::settings::update(cx, |s| crate::theme_bundle::switch(s, String::new(), None));
     }
     let key = theme_key(&id);
     let gone = id.clone();

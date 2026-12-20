@@ -378,8 +378,9 @@ struct Dock {
     /// way; and whether one is under way now (the windows are off their places).
     slide_gen: u32,
     sliding: bool,
-    /// Where the slide under way has got to (0 up, 1 away): a slide the other way begins there, not at its own start.
-    slide_p: f32,
+    /// Where each island of the slide under way has got to (0 up, 1 away; a little past either end while it rises before going
+    /// or settles on its spring): a slide the other way begins there, not at its own start.
+    slide_each: Vec<(isize, f32)>,
     /// Auto-hide: since when the pointer has been at the screen's edge without leaving it (`Settings::dock_reveal_delay`).
     edge_since: Option<Instant>,
 }
@@ -1734,7 +1735,7 @@ fn open_dock(d: &monitors::Display, cx: &mut App) {
         tucked: false,
         slide_gen: 0,
         sliding: false,
-        slide_p: 0.0,
+        slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
         region: None,
@@ -1986,9 +1987,12 @@ fn autohide_decision(tucked: bool, at_edge: bool, near: bool, kept: bool, covere
     (now.duration_since(away_since) >= after).then_some(true)
 }
 
-/// How long auto-hide's slide takes (`Settings::dock_autohide_slide`), and how often its windows move when the display's refresh
-/// cannot be waited for (see `slide_tuck`).
-const SLIDE_FOR: Duration = Duration::from_millis(180);
+/// Auto-hide's slide (`Settings::dock_autohide_slide`): how long going away takes, how long the spring that brings the dock up runs
+/// (seconds), how far behind the lead island the other two move, and how often the windows move when the display's refresh cannot
+/// be waited for (see `slide_tuck`).
+const HIDE_FOR: f32 = 0.30;
+const SHOW_FOR: f32 = 0.35;
+const STAGGER: f32 = 0.04;
 const SLIDE_FRAME: Duration = Duration::from_millis(15);
 /// A wait for the display's refresh that returns faster than this did not wait for one (as `rf_glass` counts it).
 const INSTANT_FLUSH: Duration = Duration::from_micros(500);
@@ -2000,7 +2004,8 @@ fn island_windows(dock: &Dock) -> Vec<(isize, Rect)> {
 }
 
 /// How far a slide has moved the islands at `p` (0 up, 1 away), device px: at 1 all of them are past the screen's edge. Along y for
-/// a dock at the bottom, along x for one at the right.
+/// a dock at the bottom, along x for one at the right. A `p` a little below 0 puts them a little above their places (the rise before
+/// going, the spring's swing past its place coming up).
 fn slide_offset(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], p: f32) -> (i32, i32) {
     let far = wins
         .iter()
@@ -2008,7 +2013,7 @@ fn slide_offset(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], p: f32) ->
         .max()
         .unwrap_or(0)
         .max(0);
-    let d = (far as f32 * p.clamp(0.0, 1.0)).round() as i32;
+    let d = (far as f32 * p.clamp(-0.2, 1.0)).round() as i32;
     if edge == DockEdge::Right { (d, 0) } else { (0, d) }
 }
 
@@ -2023,22 +2028,37 @@ fn slide_enters_other(edge: DockEdge, screen: Rect, wins: &[(isize, Rect)], othe
     })
 }
 
-/// Where a slide is after `t` of its time (0..=1), 0 being up: going down it starts slowly and leaves fast; coming up it arrives
-/// slowly.
-fn slide_progress(down: bool, t: f32) -> f32 {
-    let t = t.clamp(0.0, 1.0);
+/// Where an island is `t` seconds into a slide that began with it at `from` (0 up, 1 away). The user asked for it to move like a
+/// real thing (2026-12-20). Going away it first rises a little, the way something heavy is lifted before it drops, then falls ever
+/// faster over the edge (a "back" ease-in: the rise is under 4 % of the way). Coming up it arrives on a spring ([`spring`]) that
+/// does not swing past its place: the user tried a swing on the way in and wanted it only on the way out.
+fn slide_at(down: bool, from: f32, t: f32) -> f32 {
+    if t <= 0.0 {
+        return from;
+    }
     if down {
-        t * t
+        let u = (t / HIDE_FOR).min(1.0);
+        from + (1.0 - from) * (2.0 * u * u * u - u * u)
+    } else if t >= SHOW_FOR {
+        0.0
     } else {
-        let u = 1.0 - t;
-        u * u
+        from * spring(t)
     }
 }
 
-/// The time (0..=1) at which a slide is at `p` ([`slide_progress`] turned round).
-fn slide_time_at(down: bool, p: f32) -> f32 {
-    let p = p.clamp(0.0, 1.0);
-    if down { p.sqrt() } else { 1.0 - p.sqrt() }
+/// A critically damped spring that starts at 1, already moving toward 0, and comes to rest at 0 without going past it (closed form,
+/// so a frame that comes late takes the spring where it really is): most of the way in 150 ms, and at `SHOW_FOR` what is left is under
+/// 1 % of the way, which the slide puts at 0.
+fn spring(t: f32) -> f32 {
+    const OMEGA: f32 = 20.0;
+    const SPEED: f32 = -4.0;
+    (1.0 + (OMEGA + SPEED) * t) * (-OMEGA * t).exp()
+}
+
+/// How long after the slide begins an island starts: the middle island leads the dock up and the side islands follow; going away
+/// the sides go first and the middle last. The three then move as a wave, not as one block.
+fn slide_delay(down: bool, kind: Kind) -> f32 {
+    if (kind == Kind::Middle) != down { 0.0 } else { STAGGER }
 }
 
 /// Auto-hide puts `mon`'s dock away or brings it up by sliding its islands over the screen's edge (Pa.One1 on Discord, 2026-12-05:
@@ -2064,18 +2084,30 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
         return;
     };
     let down = dock.tucked;
-    // (a slide the other way under way: this one takes over where it is, at the time that gives that place)
-    let from = if dock.sliding { dock.slide_p } else if down { 0.0 } else { 1.0 };
-    let began = Instant::now() - SLIDE_FOR.mul_f32(slide_time_at(down, from));
+    // (a slide the other way under way: this one takes each island over where it is)
+    let start = if down { 0.0 } else { 1.0 };
+    let from: Vec<(isize, f32)> = wins
+        .iter()
+        .map(|(h, _)| (*h, if dock.sliding { dock.slide_each.iter().find(|(w, _)| w == h).map_or(start, |(_, p)| *p) } else { start }))
+        .collect();
+    let delays: Vec<(isize, f32)> = dock.placed.iter().map(|p| (p.hwnd, slide_delay(down, p.kind))).collect();
+    let began = Instant::now();
     dock.slide_gen = dock.slide_gen.wrapping_add(1);
     dock.sliding = true;
     let this_slide = dock.slide_gen;
     if !down {
         // (up: the windows wait past the edge, or where the slide down left them, and are shown there, then come in)
-        let (dx, dy) = slide_offset(edge, screen, &wins, from);
+        let at: Vec<(isize, Rect)> = wins
+            .iter()
+            .map(|(h, r)| {
+                let p = from.iter().find(|(w, _)| w == h).map_or(start, |(_, p)| *p);
+                let (dx, dy) = slide_offset(edge, screen, &wins, p);
+                (*h, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy))
+            })
+            .collect();
         on_message_loop(cx, move || {
-            for (h, r) in wins {
-                island::place(h, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy));
+            for (h, r) in at {
+                island::place(h, r);
                 island::set_visible(h, true);
             }
         });
@@ -2111,7 +2143,7 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
             if waited < INSTANT_FLUSH {
                 cx.background_executor().timer(SLIDE_FRAME).await;
             }
-            let t = began.elapsed().as_secs_f32() / SLIDE_FOR.as_secs_f32();
+            let t = began.elapsed().as_secs_f32();
             let going = cx.update(|cx| {
                 let Some(dock) = host_mut(cx).and_then(|h| h.dock_mut(mon)) else { return false };
                 if dock.slide_gen != this_slide {
@@ -2119,20 +2151,35 @@ fn slide_tuck(mon: MonId, cx: &mut App) {
                 }
                 // (the places are read again each frame: a new layout during the slide is followed)
                 let wins = island_windows(dock);
-                let done = t >= 1.0;
+                let done = t >= (if down { HIDE_FOR } else { SHOW_FOR }) + STAGGER;
                 if done {
                     dock.sliding = false;
                 }
-                dock.slide_p = slide_progress(down, t);
-                let (dx, dy) = slide_offset(edge, screen, &wins, dock.slide_p);
+                let each: Vec<(isize, f32)> = wins
+                    .iter()
+                    .map(|(h, _)| {
+                        let p0 = from.iter().find(|(w, _)| w == h).map_or(start, |(_, p)| *p);
+                        let late = delays.iter().find(|(w, _)| w == h).map_or(0.0, |(_, d)| *d);
+                        (*h, if done { 1.0 - start } else { slide_at(down, p0, t - late) })
+                    })
+                    .collect();
+                let to: Vec<(isize, Rect, Rect)> = wins
+                    .iter()
+                    .map(|(h, r)| {
+                        let p = each.iter().find(|(w, _)| w == h).map_or(0.0, |(_, p)| *p);
+                        let (dx, dy) = slide_offset(edge, screen, &wins, p);
+                        (*h, *r, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy))
+                    })
+                    .collect();
+                dock.slide_each = each;
                 on_message_loop(cx, move || {
-                    for (h, r) in wins {
+                    for (h, r, moved) in to {
                         if done && down {
                             // away: hidden, and put back at its place for whatever shows it next
                             island::set_visible(h, false);
                             island::place(h, r);
                         } else {
-                            island::place(h, Rect::new(r.left + dx, r.top + dy, r.right + dx, r.bottom + dy));
+                            island::place(h, moved);
                         }
                     }
                 });
@@ -2341,6 +2388,19 @@ fn apply_opacity(cx: &mut App) {
     .detach();
 }
 
+/// Whether a dock brought up over a full-screen program stays up a while longer at the end of its moment: the pointer is on one of
+/// its islands (with a few px of slack, as a hand rests there), or a menu or preview of the dock is open. Pure.
+fn keep_peek(pointer: Option<(i32, i32)>, islands: Option<&layout::Islands>, ours_open: bool) -> bool {
+    const SLACK: i32 = 8;
+    if ours_open {
+        return true;
+    }
+    let (Some((x, y)), Some(i)) = (pointer, islands) else { return false };
+    [i.left, i.middle, i.right]
+        .iter()
+        .any(|r| r.right > r.left && x >= r.left - SLACK && x < r.right + SLACK && y >= r.top - SLACK && y < r.bottom + SLACK)
+}
+
 fn hidden_for_fullscreen(told: bool, peek_until: Option<Instant>, now: Instant) -> bool {
     told && !peek_until.is_some_and(|until| now < until)
 }
@@ -2391,6 +2451,21 @@ fn end_peek(id: MonId, cx: &mut App) {
         look_at_peek_end(id, cx);
         return;
     }
+    // The pointer on the dock, or a menu or preview of it open: the moment goes on too. A click on the dock leaves the game in front
+    // (the dock never takes the keyboard), so the look above found the game and the dock went down half a second after the click,
+    // under the pointer, before its windows could be seen (the user, 2026-12-20: "in a game I press Win, point at the dock to see an
+    // app's windows; I click the dock and it closes by itself half a second later").
+    let islands = d.geo.as_ref().map(|g| g.islands);
+    let ours_open = super::app_menu::is_open(cx) || super::island_menu::is_open(cx) || super::sys_menu::is_open(cx) || super::hover_preview::is_shown(cx);
+    if keep_peek(cursor_px(), islands.as_ref(), ours_open) {
+        let Some(host) = host_mut(cx) else { return };
+        let Some(d) = host.dock_mut(id) else { return };
+        d.peek_until = Some(now + PEEK_FOR);
+        look_at_peek_end(id, cx);
+        return;
+    }
+    let Some(host) = host_mut(cx) else { return };
+    let Some(d) = host.dock_mut(id) else { return };
     d.peek_until = None;
     let on = rf_win::dock::fullscreen::on_monitor(d.monitor.rect);
     if on != d.fullscreen {
@@ -2894,7 +2969,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
         tucked: false,
         slide_gen: 0,
         sliding: false,
-        slide_p: 0.0,
+        slide_each: Vec::new(),
         inside_at: None,
         edge_since: None,
         region: None,
@@ -3161,7 +3236,7 @@ pub fn run(messages: Option<UnboundedReceiver<String>>, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
-    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_enters_other, slide_offset, slide_progress, slide_time_at, switch_stops};
+    use super::{Changes, Geo, Kind, MonId, Prefs, Settings, changes, file_changed, lowered, lowered_rect, panel_is_hit, region_differs, side_drop, slide_at, slide_delay, slide_enters_other, slide_offset, spring, switch_stops, HIDE_FOR, SHOW_FOR, STAGGER};
     use super::DockEdge;
 
     /// A dock hides for a full-screen program, except in the moment after it was brought up over one for the Start panel.
@@ -3176,6 +3251,22 @@ mod tests {
         assert!(!super::hidden_for_fullscreen(true, Some(until), now + Duration::from_millis(1499)));
         assert!(super::hidden_for_fullscreen(true, Some(until), until), "the moment is over");
         assert!(!super::hidden_for_fullscreen(false, Some(until), now), "nothing full-screen in front: shown either way");
+    }
+
+    /// A dock brought up over a game stays up while the pointer is on it or its menu or preview is open, and goes when the pointer
+    /// has left: a click on the dock leaves the game in front, and the dock went down under the pointer half a second later.
+    #[test]
+    fn a_dock_over_a_game_stays_while_the_pointer_is_on_it() {
+        use rf_win::dock::layout::{Islands, Rect};
+        let i = Islands { left: Rect::new(10, 1000, 110, 1060), middle: Rect::new(800, 1000, 1100, 1060), right: Rect::new(1800, 1000, 1900, 1060) };
+        assert!(super::keep_peek(Some((900, 1030)), Some(&i), false), "on the middle island");
+        assert!(super::keep_peek(Some((105, 995)), Some(&i), false), "a few px off an island's edge counts");
+        assert!(!super::keep_peek(Some((900, 500)), Some(&i), false), "the pointer is back in the game");
+        assert!(super::keep_peek(Some((900, 500)), Some(&i), true), "a menu or preview of the dock is open");
+        assert!(!super::keep_peek(None, Some(&i), false), "no pointer read");
+        assert!(!super::keep_peek(Some((900, 1030)), None, false), "a dock without geometry");
+        let empty = Islands { left: Rect::new(0, 0, 0, 0), middle: Rect::new(800, 1000, 1100, 1060), right: Rect::new(0, 0, 0, 0) };
+        assert!(!super::keep_peek(Some((3, 3)), Some(&empty), false), "an empty island has no area");
     }
     use rf_win::dock::hit::{self, Part};
     use rf_win::dock::layout::{self, Rect, Widths};
@@ -3223,15 +3314,45 @@ mod tests {
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 1.0), (0, 93));
         assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, 0.0), (0, 0));
         assert_eq!(slide_offset(DockEdge::Right, screen, &wins, 1.0), (2550, 0));
-        // down starts slowly, up arrives slowly; each ends where the other begins
-        for down in [true, false] {
-            assert_eq!(slide_progress(down, 0.0), if down { 0.0 } else { 1.0 });
-            assert_eq!(slide_progress(down, 1.0), if down { 1.0 } else { 0.0 });
-            for p in [0.0f32, 0.3, 0.7, 1.0] {
-                assert!((slide_progress(down, slide_time_at(down, p)) - p).abs() < 1e-5, "{down} {p}");
+        // a little past the place: a little above it
+        assert_eq!(slide_offset(DockEdge::Bottom, screen, &wins, -0.1), (0, -9));
+    }
+
+    /// The user's ask (2026-12-20): the dock goes and comes like a real thing, on a spring.
+    #[test]
+    fn auto_hide_slide_rises_before_going_and_settles_on_a_spring_coming_up() {
+        // going away: from its place, up a little first (never more than 4 % of the way), then over the edge, ending there
+        assert_eq!(slide_at(true, 0.0, 0.0), 0.0);
+        assert!(slide_at(true, 0.0, HIDE_FOR / 3.0) < 0.0 && slide_at(true, 0.0, HIDE_FOR / 3.0) > -0.04);
+        assert_eq!(slide_at(true, 0.0, HIDE_FOR), 1.0);
+        let (mut last, mut low) = (0.0f32, 0.0f32);
+        for i in 0..=60 {
+            let p = slide_at(true, 0.0, HIDE_FOR * i as f32 / 60.0);
+            low = low.min(p);
+            if p > 0.0 {
+                assert!(p >= last, "once going, it only goes");
             }
+            last = p;
         }
-        assert!(slide_progress(true, 0.5) < 0.5 && slide_progress(false, 0.5) < 0.5);
+        assert!(low < -0.03);
+        // coming up: most of the way within 150 ms, never past its place, only ever closer, and at rest at the end
+        assert_eq!(slide_at(false, 1.0, 0.0), 1.0);
+        assert!(slide_at(false, 1.0, 0.15) < 0.2);
+        let mut last = 1.0f32;
+        for i in 0..=80 {
+            let p = slide_at(false, 1.0, i as f32 * 0.005);
+            assert!(p >= 0.0 && p <= last, "{i}: {p} after {last}");
+            last = p;
+        }
+        assert!(spring(SHOW_FOR - 0.01) < 0.01);
+        assert_eq!(slide_at(false, 1.0, SHOW_FOR), 0.0);
+        // a slide that takes over halfway starts where the islands are
+        assert_eq!(slide_at(false, 0.5, 0.0), 0.5);
+        assert!((slide_at(false, 0.5, 0.05) - 0.5 * spring(0.05)).abs() < 1e-6);
+        assert!((slide_at(true, 0.4, HIDE_FOR) - 1.0).abs() < 1e-6);
+        // the middle island leads coming up and goes last going away
+        assert_eq!((slide_delay(false, Kind::Middle), slide_delay(false, Kind::Left)), (0.0, STAGGER));
+        assert_eq!((slide_delay(true, Kind::Middle), slide_delay(true, Kind::Right)), (STAGGER, 0.0));
     }
 
     #[test]

@@ -308,6 +308,25 @@ impl Nearby {
         self.inner.advertise();
     }
 
+    /// Feed system DNS-SD results through the same peer and identity checks as built-in discovery.
+    #[cfg(target_os = "ios")]
+    pub fn bonjour_service(&self, id: String, port: u16, addrs: Vec<IpAddr>, txt: HashMap<String, String>) {
+        if self.inner.cfg.discovery || id.len() != 20 || !id.bytes().all(|b| b.is_ascii_hexdigit()) { return; }
+        if port == 0 {
+            self.inner.peer_gone(&id);
+            return;
+        }
+        if txt.get("id") != Some(&id) || addrs.is_empty() { return; }
+        let (link_kind, link_mbps) = txt.get("link").map(|s| discovery::parse_link(s)).unwrap_or_default();
+        self.inner.peer_seen(discovery::Seen {
+            name: txt.get("name").cloned().unwrap_or_else(|| id.clone()),
+            os: txt.get("os").cloned().unwrap_or_default(),
+            proto: txt.get("proto").and_then(|s| s.parse().ok()).unwrap_or(0),
+            vis: txt.get("vis").cloned().unwrap_or_else(|| "trusted".into()),
+            id, addrs, port, link_kind, link_mbps,
+        });
+    }
+
     /// The devices seen on the network now, the trusted ones first.
     pub fn peers(&self) -> Vec<Peer> {
         self.inner.peer_list()
